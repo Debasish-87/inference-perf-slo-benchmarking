@@ -1,0 +1,2 @@
+*.ipynb linguist-documentation
+benchmark-results/** linguist-generated
