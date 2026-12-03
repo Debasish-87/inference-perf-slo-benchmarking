@@ -1,80 +1,45 @@
-# LLM Inference Benchmark
+# Inference Performance & SLO Benchmarking (vLLM, 2× Tesla T4)
 
 [![vLLM](https://img.shields.io/badge/vLLM-0.30.0-blue)](https://github.com/vllm-project/vllm)
 [![Model](https://img.shields.io/badge/model-Qwen2.5--1.5B--Instruct-orange)](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct)
 [![GPU](https://img.shields.io/badge/GPU-2x%20Tesla%20T4-76B900)](#hardware)
-[![Status](https://img.shields.io/badge/status-benchmark%20complete-brightgreen)](#13-results)
+[![Status](https://img.shields.io/badge/status-benchmark%20complete-brightgreen)](#3-results)
 
-A reproducible benchmark project for evaluating **vLLM inference performance across single-GPU and multi-GPU parallelism strategies**.
+An SRE-oriented study of LLM serving with **vLLM**: how parallelism strategy, concurrency limit and request rate affect **latency SLOs, goodput, capacity and cost**.
 
-This experiment compares three parallelism configurations — single-GPU baseline, 2-GPU tensor parallelism, and 2-GPU pipeline parallelism — while sweeping `max-num-seqs` and request rate, to see how each strategy affects throughput and latency under load.
+**Questions this project answers**
+
+* Which configuration meets the latency SLO, and up to what tested load?
+* What causes TTFT to degrade, and which setting fixes it?
+* What does a second GPU buy in goodput and cost per token?
+
+**Key results** (tested up to 3 req/s, 50 prompts per run; see [Limitations](#10-limitations))
+
+* Tensor parallelism delivered **~1.9× SLO-compliant goodput** vs. 1 GPU (~1091 vs. ~566 tok/s), at ~4% higher cost per output token.
+* At identical settings (`max-num-seqs=64`, 3 req/s), tensor parallelism gave **1.5× output throughput** and **42% lower p99 TPOT** than 1 GPU.
+* A low concurrency limit (`max-num-seqs=16`) pushed p99 TTFT to **37–68 s** at 3 req/s. At 64 it stayed under **150 ms**.
 
 ---
 
 ## Table of Contents
 
-1. [Project Goal](#1-project-goal)
-2. [Benchmark Configuration](#2-benchmark-configuration)
-3. [Experiment Design](#3-experiment-design)
-4. [Experiment Methodology](#4-experiment-methodology)
-5. [Metrics](#5-metrics)
-6. [Why Compare Parallelism Strategies?](#6-why-compare-parallelism-strategies)
-7. [Project Structure](#7-project-structure)
-8. [Scripts](#8-scripts)
-9. [Configuration Files](#9-configuration-files)
-10. [Notebook](#10-notebook)
-11. [Execution Environment](#11-execution-environment)
-12. [Reproducibility](#12-reproducibility)
-13. [Results](#13-results)
+1. [Overview](#1-overview)
+2. [SLIs and SLOs](#2-slis-and-slos)
+3. [Results](#3-results)
+4. [Bottleneck Analysis](#4-bottleneck-analysis)
+5. [Capacity Planning and Cost](#5-capacity-planning-and-cost)
+6. [Operating Guidance](#6-operating-guidance)
+7. [Experiment Setup](#7-experiment-setup)
+8. [Reproducing the Benchmark](#8-reproducing-the-benchmark)
+9. [Project Structure](#9-project-structure)
+10. [Limitations](#10-limitations)
+11. [Roadmap](#11-roadmap)
 
 ---
 
-## 1. Project Goal
+## 1. Overview
 
-The goal is to understand and measure the performance behavior of a production-style LLM inference server under different **parallelism strategies**.
-
-The experiment focuses on:
-
-* vLLM inference serving
-* single-GPU vs. tensor-parallel vs. pipeline-parallel deployment
-* GPU utilization (per-GPU)
-* GPU memory utilization
-* request concurrency (`max-num-seqs`)
-* incoming request rate
-* continuous batching
-* throughput
-* TTFT (Time To First Token)
-* TPOT (Time Per Output Token)
-* request queueing
-
-Kubernetes/EKS orchestration benchmarking will be added as a separate phase once this inference benchmark is established (see [Current Status](#14-current-status)).
-
----
-
-## 2. Benchmark Configuration
-
-### Model
-
-```text
-Qwen/Qwen2.5-1.5B-Instruct
-```
-
-### Hardware
-
-```text
-GPU:       Tesla T4
-GPU count: 2
-```
-
-### vLLM
-
-```text
-Version:                0.30.0
-Max Model Length:       2000
-GPU Memory Utilization: 0.85
-```
-
-### Parallelism configurations tested
+Three serving configurations are compared while sweeping `max-num-seqs` and request rate.
 
 | Config name | Tensor parallel size | Pipeline parallel size | GPUs used |
 |---|---|---|---|
@@ -82,230 +47,52 @@ GPU Memory Utilization: 0.85
 | `tensor_parallel_2gpu` | 2 | 1 | `[0, 1]` |
 | `pipeline_parallel_2gpu` | 1 | 2 | `[0, 1]` |
 
----
-
-## 3. Experiment Design
-
-The experiment sweeps two variables for each parallelism configuration above:
-
-```text
-max-num-seqs:  16, 64, 160
-request-rate:  1, 2, 3   (requests/second)
-```
-
-All other benchmark parameters remain fixed.
-
-### Fixed workload
-
-```text
-Dataset:            random
-Input length:       430 tokens
-Output length:      1000 tokens
-Number of prompts:  50
-Repetitions:        2
-Warm-up:            enabled
-```
-
-The benchmark uses vLLM's random dataset with controlled input and output lengths. The `benchmark_prompt.txt` file is maintained separately for reference (token-count inspection) and is **not** used as the request dataset by `vllm bench serve`.
+* **Tensor parallelism** splits each layer's weights across GPUs, so both GPUs compute every request. It can reduce per-token latency but adds inter-GPU communication.
+* **Pipeline parallelism** splits the model's layers across GPUs, so different batches can occupy different stages. It can raise throughput but may leave pipeline bubbles.
+* **Single-GPU baseline** has no parallelism overhead but is limited to one GPU's compute and memory.
 
 ---
 
-## 4. Experiment Methodology
+## 2. SLIs and SLOs
 
-For each parallelism config × `max-num-seqs` × `request-rate` combination:
+| SLI | Meaning | SLO |
+|---|---|---|
+| TTFT (Time To First Token) | How long a user waits before output starts | < 2000 ms |
+| TPOT (Time Per Output Token) | How fast output streams after it starts | < 50 ms |
+| Failed requests | Reliability under load | Tracked (0 observed) |
+| Goodput | SLO-compliant output tokens/s (computation in the analysis notebook) | Maximize |
 
-```text
-1. Start a fresh vLLM server with the given parallelism config and max-num-seqs
-2. Allow the server to initialize (cold start)
-3. Run a warm-up pass at the target request rate
-4. Run the benchmark workload (2 timed repetitions)
-5. Save the raw benchmark result(s) and GPU-utilization log
-6. Stop the server
-7. Repeat for the next combination
-```
-
-Each run produces a warm-up result plus two timed repetitions (`*-run-warmup.json`, `*-run-1.json`, `*-run-2.json`), which are consolidated into `benchmark-summary.csv`. Every server startup is also paired with a vLLM server log and a per-second GPU-utilization CSV under `logs/`.
+Supporting signals: request and output token throughput, mean queue time, cold-start time, and per-GPU utilization and memory.
 
 ---
 
-## 5. Metrics
+## 3. Results
 
-The benchmark results are analyzed for:
+### Same settings, three configurations (`max-num-seqs=64`, 3 req/s)
 
-* Request throughput / output token throughput
-* TTFT (Time To First Token) — mean / p99
-* TPOT (Time Per Output Token) — mean / p99
-* Mean queue time
-* Cold-start time
-* GPU utilization and memory usage (per GPU, over time)
-* Completed vs. failed requests
+| Config | Output tok/s | p99 TTFT (ms) | p99 TPOT (ms) | TPOT SLO |
+|---|---|---|---|---|
+| `baseline_1gpu` | 727 | 146 | 53.6 | Fail |
+| `pipeline_parallel_2gpu` | 906 | 96 | 39.9 | Pass |
+| `tensor_parallel_2gpu` | 1091 | 113 | 30.9 | Pass |
 
----
+Tensor parallelism has the highest throughput and lowest p99 TPOT. Pipeline parallelism has the lowest p99 TTFT in this comparison.
 
-## 6. Why Compare Parallelism Strategies?
+### Full summary at 3 req/s (averaged over timed repetitions, warm-up excluded)
 
-* **Tensor parallelism** splits each layer's weights across GPUs, so every request is computed jointly by both GPUs — this reduces per-token latency but adds inter-GPU communication overhead.
-* **Pipeline parallelism** splits the model's layers across GPUs, so different requests can be processed on different pipeline stages concurrently — this can raise throughput but adds pipeline bubble latency.
-* **Single-GPU baseline** has no parallelism overhead but is limited by one GPU's compute and memory.
+| Config | max-num-seqs | Output tok/s | p99 TTFT (ms) | p99 TPOT (ms) |
+|---|---|---|---|---|
+| baseline_1gpu | 16 | 478 | 67,916 | 29.3 |
+| baseline_1gpu | 64 | 727 | 146 | 53.6 |
+| baseline_1gpu | 160 | 727 | 147 | 53.6 |
+| pipeline_parallel_2gpu | 16 | 507 | 59,389 | 26.0 |
+| pipeline_parallel_2gpu | 64 | 906 | 96 | 39.9 |
+| pipeline_parallel_2gpu | 160 | 906 | 94 | 39.8 |
+| tensor_parallel_2gpu | 16 | 749 | 37,077 | 18.7 |
+| tensor_parallel_2gpu | 64 | 1091 | 113 | 30.9 |
+| tensor_parallel_2gpu | 160 | 1091 | 111 | 30.9 |
 
-Sweeping `max-num-seqs` and request rate alongside these configs shows *where* each strategy's throughput/latency trade-off actually pays off, rather than assuming more GPUs always means better performance.
-
----
-
-## 7. Project Structure
-
-```text
-llm-inference-benchmark/
-│
-├── benchmark-results/
-│   ├── checkpoint.json
-│   ├── logs/
-│   │   ├── vllm-<config>-seqs<N>.log
-│   │   └── gpu-util-<config>-seqs<N>.csv
-│   ├── plots/
-│   │   ├── throughput-vs-request-rate-<config>.png
-│   │   ├── p99-ttft-vs-request-rate-<config>.png
-│   │   └── p99-tpot-vs-request-rate-<config>.png
-│   └── results/
-│       └── raw/
-│           ├── benchmark-summary.csv
-│           ├── run-metadata.jsonl
-│           └── <config>-max-num-seqs-<N>-rate-<R>-run-{warmup,1,2}.json
-│
-├── configs/
-│   └── baseline.yaml
-│
-├── notebooks/
-│   └── llm-inference-benchmark.ipynb
-│
-├── scripts/
-│   ├── count_prompt_tokens.py
-│   ├── run_benchmark.sh
-│   └── start_server.sh
-│
-├── workloads/
-│   ├── prompts/
-│   │   └── benchmark_prompt.txt
-│   └── workload.yaml
-│
-├── README.md
-└── .gitignore
-```
-
-`<config>` is one of `baseline_1gpu`, `tensor_parallel_2gpu`, `pipeline_parallel_2gpu`; `<N>` is `16`, `64`, or `160`; `<R>` is request rate `1`, `2`, or `3`.
-
----
-
-## 8. Scripts
-
-### `scripts/start_server.sh`
-
-Starts a vLLM server with a selected parallelism config and `max-num-seqs` value; the rest of the server configuration stays fixed.
-
-```bash
-./scripts/start_server.sh baseline_1gpu 64
-./scripts/start_server.sh tensor_parallel_2gpu 160
-```
-
-### `scripts/run_benchmark.sh`
-
-Runs the vLLM benchmark against the running server at a given request rate and saves the result under `results/raw/`, named for the tested config, `max-num-seqs`, and rate.
-
-```bash
-./scripts/run_benchmark.sh tensor_parallel_2gpu 64 2
-```
-
-### `scripts/count_prompt_tokens.py`
-
-Loads the Qwen tokenizer and reports the character count and token count of `workloads/prompts/benchmark_prompt.txt`. This is a utility for inspecting the reference prompt, not the random benchmark workload.
-
-```bash
-python scripts/count_prompt_tokens.py
-```
-
----
-
-## 9. Configuration Files
-
-| File | Purpose |
-|---|---|
-| `configs/baseline.yaml` | Model, hardware, vLLM version, the 3 parallelism configs, `max-num-seqs`/`request-rate` sweep values, repetitions, SLO thresholds (TTFT/TPOT), and GPU cost inputs. |
-| `workloads/workload.yaml` | Documents the benchmark workload: 50 requests, request rates of 1/2/3 RPS, 430 input tokens, 1000 output tokens, 2 repetitions, warm-up enabled. |
-
----
-
-## 10. Notebook
-
-```text
-notebooks/llm-inference-benchmark.ipynb
-```
-
-Provides the end-to-end benchmark workflow:
-
-```text
-GPU verification
-      ↓
-vLLM setup
-      ↓
-vLLM server startup (per parallelism config)
-      ↓
-health check
-      ↓
-benchmark execution (per max-num-seqs × request-rate)
-      ↓
-raw JSON results + GPU-util logs
-      ↓
-metric extraction
-      ↓
-summary table (benchmark-summary.csv)
-      ↓
-plots
-      ↓
-analysis
-```
-
-Designed to run in a GPU environment such as Kaggle.
-
----
-
-## 11. Execution Environment
-
-Development workflow:
-
-```text
-Local VS Code → Project development → GitHub → Kaggle GPU environment
-      → Actual benchmark execution → Raw results → Analysis and plots
-```
-
-* **Development:** local, VS Code
-* **Execution:** Kaggle, 2x Tesla T4 GPU
-
----
-
-## 12. Reproducibility
-
-The benchmark keeps the following fixed across experiments:
-
-```text
-Model
-GPU type
-vLLM version
-Max model length
-GPU memory utilization
-Input token length
-Output token length
-Request count
-Warm-up procedure
-Benchmark repetitions
-```
-
-Only **parallelism config**, **`max-num-seqs`**, and **`request-rate`** are varied between runs.
-
----
-
-## 13. Results
-
-Raw results live in [`benchmark-results/results/raw/`](benchmark-results/results/raw/), aggregated into [`benchmark-summary.csv`](benchmark-results/results/raw/benchmark-summary.csv), with per-run metadata in [`run-metadata.jsonl`](benchmark-results/results/raw/run-metadata.jsonl). Per-run vLLM server logs and GPU-utilization CSVs are under [`benchmark-results/logs/`](benchmark-results/logs/).
+No requests failed (`failed = 0` across all 81 timed and warm-up runs).
 
 ### Throughput vs. request rate
 
@@ -325,35 +112,174 @@ Raw results live in [`benchmark-results/results/raw/`](benchmark-results/results
 |---|---|---|
 | ![p99 TPOT baseline](benchmark-results/plots/p99-tpot-vs-request-rate-baseline_1gpu.png) | ![p99 TPOT tensor parallel](benchmark-results/plots/p99-tpot-vs-request-rate-tensor_parallel_2gpu.png) | ![p99 TPOT pipeline parallel](benchmark-results/plots/p99-tpot-vs-request-rate-pipeline_parallel_2gpu.png) |
 
-### Summary (averaged over timed repetitions, warm-up excluded)
+Raw results are in [`benchmark-results/results/raw/`](benchmark-results/results/raw/), aggregated into [`benchmark-summary.csv`](benchmark-results/results/raw/benchmark-summary.csv), with per-run metadata in [`run-metadata.jsonl`](benchmark-results/results/raw/run-metadata.jsonl). Server logs and GPU-utilization CSVs are in [`benchmark-results/logs/`](benchmark-results/logs/).
 
-| Config | max-num-seqs | Rate (req/s) | Output tok/s | p99 TTFT (ms) | p99 TPOT (ms) |
-|---|---|---|---|---|---|
-| baseline_1gpu | 16 | 3 | 478 | 67,916 | 29.3 |
-| baseline_1gpu | 64 | 3 | 727 | 146 | 53.6 |
-| baseline_1gpu | 160 | 3 | 727 | 147 | 53.6 |
-| pipeline_parallel_2gpu | 16 | 3 | 507 | 59,389 | 26.0 |
-| pipeline_parallel_2gpu | 64 | 3 | 906 | 96 | 39.9 |
-| pipeline_parallel_2gpu | 160 | 3 | 906 | 94 | 39.8 |
-| tensor_parallel_2gpu | 16 | 3 | 749 | 37,077 | 18.7 |
-| tensor_parallel_2gpu | 64 | 3 | 1091 | 113 | 30.9 |
-| tensor_parallel_2gpu | 160 | 3 | 1091 | 111 | 30.9 |
+---
 
-No requests failed in any run (`failed = 0` across all 81 timed + warm-up runs).
+## 4. Bottleneck Analysis
 
-**Takeaway:** at `max-num-seqs = 16`, concurrency is the bottleneck for all three configs — requests queue up and p99 TTFT balloons into tens of seconds as request rate rises. Once `max-num-seqs` is raised to 64 (no further gain at 160), queueing disappears and each config's real throughput ceiling shows: **`tensor_parallel_2gpu` gives the highest throughput and lowest p99 TPOT**, `pipeline_parallel_2gpu` is a middle ground, and `baseline_1gpu` is the throughput floor. Full per-run numbers are in `benchmark-summary.csv`; GPU-level utilization behind these numbers is in `logs/gpu-util-*.csv`.
+**TTFT degradation from a low concurrency limit**
 
-### SLO pass, goodput & cost analysis
+| | |
+|---|---|
+| **Symptom** | p99 TTFT of 37–68 s at 3 req/s with `max-num-seqs=16`; TTFT SLO failed |
+| **Diagnosis** | Requests wait for a free sequence slot (admission queueing) |
+| **Change** | Raise `max-num-seqs` to 64 |
+| **Outcome** | p99 TTFT under 150 ms in all three configurations |
+| **Trade-off** | p99 TPOT rises because more sequences share each step. On 1 GPU it reaches 53.6 ms and breaches the 50 ms SLO |
 
-An SLO of **TTFT < 2000 ms** and **TPOT < 50 ms** is applied to every run to compute **goodput** (throughput counted only from requests that meet the SLO), the max sustainable request rate per config, and cost per 1M output tokens.
+Going from 64 to 160 changed little. Each run sends only 50 prompts, so neither limit can be reached.
 
-| SLO pass & goodput per run | Max sustainable QPS per config | Cost per 1M output tokens |
+---
+
+## 5. Capacity Planning and Cost
+
+| Config | Highest tested rate meeting SLO | Goodput (tok/s) | Cost per 1M output tokens |
+|---|---|---|---|
+| `baseline_1gpu` | 1 req/s | ~566 | ~$0.258 |
+| `pipeline_parallel_2gpu` | 3 req/s (test maximum) | ~906 | See cost chart |
+| `tensor_parallel_2gpu` | 3 req/s (test maximum) | ~1091 | ~$0.268 |
+
+These figures apply to `max-num-seqs ≥ 64`. At 16, every configuration failed the SLO at every request rate (goodput = 0). GPU cost inputs are in `configs/baseline.yaml`.
+
+| SLO pass and goodput per run | Max sustainable QPS per config | Cost per 1M output tokens |
 |---|---|---|
 | ![SLO pass and goodput table](benchmark-results/slo-goodput-table.png) | ![Max sustainable QPS](benchmark-results/max-sustainable-qps.png) | ![Cost analysis](benchmark-results/cost-analysis.png) |
 
-**Takeaway:**
-* At `max-num-seqs = 16`, every config **fails the SLO** at every request rate (goodput = 0) — TTFT queueing alone blows past the 2000 ms budget.
-* At `max-num-seqs ≥ 64`, `tensor_parallel_2gpu` sustains up to **3 req/s with ~1091 tok/s goodput**, `pipeline_parallel_2gpu` sustains 3 req/s at ~906 tok/s, while `baseline_1gpu` only sustains **1 req/s** (~566 tok/s) before its TPOT breaches 50 ms.
-* On cost per 1M output tokens, `baseline_1gpu` is the cheapest (~$0.258) but caps out at the lowest goodput ceiling; `tensor_parallel_2gpu` costs ~4% more per token (~$0.268) for roughly **2x the sustainable goodput** — the better choice whenever throughput headroom matters more than the small per-token cost delta.
+---
+
+## 6. Operating Guidance
+
+Derived from this benchmark and valid only for this model, hardware and workload shape.
+
+| If you see | Likely cause | Action |
+|---|---|---|
+| TTFT in seconds while TPOT stays low | Concurrency limit too low | Raise `max-num-seqs` (16 → 64) |
+| TPOT above 50 ms on 1 GPU | Load beyond single-GPU capacity | Keep to about 1 req/s, or move to 2-GPU tensor parallelism |
+| Need more throughput headroom | 1-GPU capacity limit | Prefer tensor parallelism (best goodput of the three) |
 
 ---
+
+## 7. Experiment Setup
+
+### Model
+
+`Qwen/Qwen2.5-1.5B-Instruct`
+
+### Hardware
+
+2× Tesla T4 (Kaggle GPU environment)
+
+### vLLM
+
+```text
+Version:                0.30.0
+Max Model Length:       2000
+GPU Memory Utilization: 0.85
+```
+
+### Sweep
+
+```text
+max-num-seqs:  16, 64, 160
+request-rate:  1, 2, 3   (requests/second)
+```
+
+### Fixed workload
+
+```text
+Dataset:            random
+Input length:       430 tokens
+Output length:      1000 tokens
+Number of prompts:  50
+Repetitions:        2
+Warm-up:            enabled
+```
+
+`benchmark_prompt.txt` is kept for token-count inspection only. It is **not** the request dataset used by `vllm bench serve`.
+
+### Method
+
+For each configuration × `max-num-seqs` × request rate:
+
+1. Start a fresh vLLM server
+2. Wait for initialization (cold start)
+3. Run a warm-up pass at the target rate
+4. Run two timed repetitions
+5. Save raw results and the GPU-utilization log
+6. Stop the server
+
+Only parallelism configuration, `max-num-seqs` and request rate vary between runs.
+
+---
+
+## 8. Reproducing the Benchmark
+
+Start a server with a configuration and `max-num-seqs` value:
+
+```bash
+./scripts/start_server.sh tensor_parallel_2gpu 64
+```
+
+Run the workload against it at a given request rate:
+
+```bash
+./scripts/run_benchmark.sh tensor_parallel_2gpu 64 2
+```
+
+Inspect the reference prompt's token count:
+
+```bash
+python scripts/count_prompt_tokens.py
+```
+
+The end-to-end workflow (GPU check, server startup, health check, benchmark, metric extraction, plots, analysis) is in `notebooks/llm-inference-benchmark.ipynb`.
+
+| File | Purpose |
+|---|---|
+| `configs/baseline.yaml` | Model, hardware, vLLM version, parallelism configs, sweep values, repetitions, SLO thresholds and GPU cost inputs |
+| `workloads/workload.yaml` | Workload definition: request count, rates, token lengths, repetitions, warm-up |
+
+---
+
+## 9. Project Structure
+
+```text
+inference-performance/
+├── benchmark-results/
+│   ├── checkpoint.json
+│   ├── slo-goodput-table.png
+│   ├── max-sustainable-qps.png
+│   ├── cost-analysis.png
+│   ├── logs/
+│   │   ├── vllm-<config>-seqs<N>.log
+│   │   └── gpu-util-<config>-seqs<N>.csv
+│   ├── plots/
+│   └── results/raw/
+│       ├── benchmark-summary.csv
+│       ├── run-metadata.jsonl
+│       └── <config>-max-num-seqs-<N>-rate-<R>-run-{warmup,1,2}.json
+├── configs/baseline.yaml
+├── notebooks/llm-inference-benchmark.ipynb
+├── scripts/
+│   ├── count_prompt_tokens.py
+│   ├── run_benchmark.sh
+│   └── start_server.sh
+├── workloads/
+│   ├── prompts/benchmark_prompt.txt
+│   └── workload.yaml
+├── .gitattributes
+├── .gitignore
+└── README.md
+```
+
+---
+
+## 10. Limitations
+
+* **Small sample:** 50 prompts per run, so p99 is close to the slowest single request.
+* **Short runs:** throughput includes ramp-up and drain, and does not show long-duration steady-state behavior.
+* **Load ceiling not found:** the maximum rate tested was 3 req/s, which both 2-GPU configurations still passed.
+* **Concurrency range:** limits of 64 and 160 cannot be told apart with 50 prompts.
+* **Synthetic workload:** random dataset with fixed input and output lengths.
+* **Scope:** single-node load testing. Live monitoring, alerting and failure testing are not implemented yet.
